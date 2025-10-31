@@ -6,6 +6,7 @@
 #include <iostream>
 #include <string>
 #include <cstring>
+#include <cstdint>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -13,6 +14,71 @@
 
 const int PORT = 8080;
 const int BUFFER_SIZE = 1024;
+
+bool sendAll(int socket, const void* data, size_t length) {
+    const uint8_t* buffer = static_cast<const uint8_t*>(data);
+    size_t totalSent = 0;
+
+    while (totalSent < length) {
+        ssize_t sent = send(socket, buffer + totalSent, length - totalSent, 0);
+        if (sent <= 0) {
+            return false;
+        }
+        totalSent += static_cast<size_t>(sent);
+    }
+
+    return true;
+}
+
+bool receiveAll(int socket, void* data, size_t length) {
+    uint8_t* buffer = static_cast<uint8_t*>(data);
+    size_t totalReceived = 0;
+
+    while (totalReceived < length) {
+        ssize_t received = recv(socket, buffer + totalReceived, length - totalReceived, 0);
+        if (received <= 0) {
+            return false;
+        }
+        totalReceived += static_cast<size_t>(received);
+    }
+
+    return true;
+}
+
+bool sendMessage(int socket, const std::string& message) {
+    uint32_t length = static_cast<uint32_t>(message.size());
+    uint32_t networkLength = htonl(length);
+
+    if (!sendAll(socket, &networkLength, sizeof(networkLength))) {
+        return false;
+    }
+
+    if (!message.empty() && !sendAll(socket, message.data(), message.size())) {
+        return false;
+    }
+
+    return true;
+}
+
+bool receiveMessage(int socket, std::string& outMessage) {
+    uint32_t networkLength = 0;
+    if (!receiveAll(socket, &networkLength, sizeof(networkLength))) {
+        return false;
+    }
+
+    uint32_t length = ntohl(networkLength);
+    if (length > static_cast<uint32_t>(BUFFER_SIZE)) {
+        std::cerr << "Получено сообщение слишком большого размера" << std::endl;
+        return false;
+    }
+
+    outMessage.resize(length);
+    if (length > 0 && !receiveAll(socket, &outMessage[0], length)) {
+        return false;
+    }
+
+    return true;
+}
 
 int main() {
     std::cout << "=== Простой Ping-Pong сервер ===" << std::endl;
@@ -27,6 +93,13 @@ int main() {
         return 1;
     }
     std::cout << "Сокет создан" << std::endl;
+
+    int opt = 1;
+    if (setsockopt(serverSocket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+        std::cerr << "Не удалось установить SO_REUSEADDR" << std::endl;
+        close(serverSocket);
+        return 1;
+    }
     
     // 2. Настройка адреса сервера
     sockaddr_in serverAddr;                    // Структура адреса IPv4
@@ -83,22 +156,12 @@ int main() {
     std::cout << "Клиент подключен: " << clientIP << std::endl;
     
     // 6. Обработка сообщений
-    char buffer[BUFFER_SIZE];
     while (true) {
-        memset(buffer, 0, BUFFER_SIZE);        // Обнуление буфера
-        
-        // Получение сообщения
-        // recv(сокет, буфер, размер_буфера, флаги)
-        int bytesReceived = recv(clientSocket, // Клиентский сокет
-                                 buffer,       // Буфер для данных
-                                 BUFFER_SIZE - 1, // Размер буфера (-1 для '\0')
-                                 0);           // Флаги (обычно 0)
-        if (bytesReceived <= 0) {
+        std::string message;
+        if (!receiveMessage(clientSocket, message)) {
             std::cout << "Клиент отключился" << std::endl;
             break;
         }
-        
-        std::string message(buffer);
         std::cout << "Получено: " << message << std::endl;
         
         // Проверка команды выхода
@@ -118,10 +181,10 @@ int main() {
         // Отправка ответа
         // send(сокет, данные, размер_данных, флаги)
         std::cout << "Отправка: " << response << std::endl;
-        send(clientSocket,                    // Клиентский сокет
-             response.c_str(),                // Данные (C-строка)
-             response.length(),               // Размер данных
-             0);                              // Флаги (обычно 0)
+        if (!sendMessage(clientSocket, response)) {
+            std::cerr << "Ошибка при отправке ответа" << std::endl;
+            break;
+        }
     }
     
     // 7. Закрытие соединений
